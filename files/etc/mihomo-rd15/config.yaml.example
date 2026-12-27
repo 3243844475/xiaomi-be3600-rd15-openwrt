@@ -1,0 +1,8 @@
+# Generic example. Replace it with any Clash/Mihomo YAML:
+#   mihomo-rd15 import /path/to/config.yaml
+# TProxy ports, DNS and forwarding settings are forced in the generated runtime copy.
+
+proxies: []
+proxy-groups: []
+rules:
+  - MATCH,DIRECT

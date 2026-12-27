@@ -1,0 +1,18 @@
+# Upstream aarch64 Mihomo executable (GPL-3.0 upstream; not part of this repo)
+/files/usr/bin/mihomo
+
+# Runtime data that must never be committed
+/files/etc/mihomo-rd15/config.yaml
+/files/etc/mihomo-rd15/config.yaml.nodes
+/files/etc/mihomo-rd15/rule_provider/
+/files/etc/mihomo-rd15/subscriptions/
+/files/etc/mihomo-rd15/subscriptions.list
+*.metadb
+*.mrs
+*.log
+*.apk
+*.bin
+*.ubi
+*.gz
+*.ko
+*.o

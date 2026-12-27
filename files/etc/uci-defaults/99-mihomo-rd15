@@ -1,0 +1,19 @@
+#!/bin/sh
+
+DATA_DIR=/etc/mihomo-rd15
+
+mkdir -p "$DATA_DIR/rule_provider"
+chmod 0700 "$DATA_DIR" "$DATA_DIR/rule_provider"
+[ -f "$DATA_DIR/config.yaml" ] && chmod 0600 "$DATA_DIR/config.yaml"
+chmod 0644 "$DATA_DIR/firewall.nft" "$DATA_DIR/geoip.metadb" 2>/dev/null
+
+# TProxy nftables table is loaded and removed by the init script itself;
+# no fw4 include or expensive firewall reload is needed.
+if uci -q get firewall.mihomo_rd15 >/dev/null 2>&1; then
+	uci -q delete firewall.mihomo_rd15
+	uci -q commit firewall
+fi
+
+[ -f /etc/sysctl.d/99-mihomo-rd15.conf ] && sysctl -e -p /etc/sysctl.d/99-mihomo-rd15.conf >/dev/null 2>&1
+
+exit 0

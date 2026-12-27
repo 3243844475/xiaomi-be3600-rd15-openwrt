@@ -1,0 +1,17 @@
+{
+	"luci-app-mihomo-rd15": {
+		"description": "Access the minimal Mihomo RD15 launcher page",
+		"read": {
+			"ubus": {
+				"luci.mihomo_rd15": [ "status", "logs", "site_check", "nodes", "import_status", "subscriptions" ]
+			},
+			"uci": [ "mihomo_rd15" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.mihomo_rd15": [ "service", "set_node", "import_url", "import_file", "clear_config", "activate_sub", "delete_sub" ]
+			},
+			"uci": [ "mihomo_rd15" ]
+		}
+	}
+}

@@ -1,0 +1,191 @@
+#!/bin/sh /etc/rc.common
+
+START=99
+STOP=10
+USE_PROCD=1
+
+PROG=/usr/bin/mihomo
+HELPER=/usr/share/mihomo-rd15/prepare.rb
+DATA_DIR=/etc/mihomo-rd15
+RUNTIME_DIR=/tmp/mihomo-rd15
+RUNTIME_CONFIG=$RUNTIME_DIR/runtime.yaml
+LOG=$RUNTIME_DIR/mihomo.log
+PREPARE_LOG=$RUNTIME_DIR/prepare.log
+PREFLIGHT_LOG=$RUNTIME_DIR/preflight.log
+
+extra_command "check" "Validate and prepare the configured YAML without starting"
+extra_command "logs" "Show recent launcher and Mihomo logs"
+
+log() {
+	logger -t mihomo-rd15 -p daemon.info -- "$*"
+}
+
+warn() {
+	logger -t mihomo-rd15 -p daemon.warn -- "$*"
+	echo "mihomo-rd15: $*" >&2
+}
+
+uci_get() {
+	uci -q get "mihomo_rd15.main.$1" 2>/dev/null || echo "$2"
+}
+
+write_dnsmasq_include() {
+	local dir
+	dir=$(uci -q get 'dhcp.@dnsmasq[0].confdir' 2>/dev/null)
+	[ -n "$dir" ] || dir=/tmp/dnsmasq.d
+	mkdir -p "$dir"
+	# Runtime-only include in tmpfs. A power loss cannot leave persistent
+	# dnsmasq pointed at a stopped Mihomo instance.
+	printf '%s\n' 'no-resolv' 'server=127.0.0.1#1053' > "$dir/mihomo-rd15.conf"
+	/etc/init.d/dnsmasq reload >/dev/null 2>&1 || /etc/init.d/dnsmasq restart >/dev/null 2>&1
+}
+
+remove_dnsmasq_include() {
+	local dir
+	dir=$(uci -q get 'dhcp.@dnsmasq[0].confdir' 2>/dev/null)
+	[ -n "$dir" ] || dir=/tmp/dnsmasq.d
+	rm -f "$dir/mihomo-rd15.conf"
+	/etc/init.d/dnsmasq reload >/dev/null 2>&1 || /etc/init.d/dnsmasq restart >/dev/null 2>&1
+}
+
+apply_firewall() {
+	local fw4x
+	fw4x=$DATA_DIR/firewall.nft
+	[ -f "$fw4x" ] || return 1
+	command -v nft >/dev/null 2>&1 || return 0
+	sysctl -e -p /etc/sysctl.d/99-mihomo-rd15.conf >/dev/null 2>&1 || true
+	# Drop the legacy fw4 TUN include from early test builds, without reloading
+	# fw4 on this low-memory system.
+	if uci -q get firewall.mihomo_rd15 >/dev/null 2>&1; then
+		uci -q delete firewall.mihomo_rd15
+		uci -q commit firewall
+	fi
+	ip rule del pref 2025 2>/dev/null || true
+	ip route replace local default dev lo table 2025
+	ip rule add pref 2025 fwmark 0x2025/0xffffffff lookup 2025
+	nft delete table inet mihomo_rd15 2>/dev/null || true
+	if ! nft -f "$fw4x"; then
+		warn "failed to load TProxy firewall table"
+		ip rule del pref 2025 2>/dev/null || true
+		ip route flush table 2025 2>/dev/null || true
+		return 1
+	fi
+}
+
+remove_firewall() {
+	nft delete table inet mihomo_rd15 >/dev/null 2>&1 || true
+	ip rule del pref 2025 2>/dev/null || true
+	ip route flush table 2025 2>/dev/null || true
+}
+
+prepare_config() {
+	local config mem gogc procs
+	config=$(uci_get config_path /etc/mihomo-rd15/config.yaml)
+	[ -s "$config" ] || {
+		warn "configuration missing: $config"
+		return 1
+	}
+	[ -x "$PROG" ] || {
+		warn "Mihomo core missing: $PROG"
+		return 1
+	}
+	[ -x "$HELPER" ] || {
+		warn "prepare helper missing: $HELPER"
+		return 1
+	}
+
+	rm -rf "$RUNTIME_DIR"
+	mkdir -p "$RUNTIME_DIR" "$DATA_DIR/rule_provider"
+	chmod 0700 "$RUNTIME_DIR" "$DATA_DIR" "$DATA_DIR/rule_provider"
+	[ -f "$config" ] && chmod 0600 "$config" 2>/dev/null
+
+	ruby "$HELPER" "$config" "$RUNTIME_CONFIG" "$PROG" \
+		"$DATA_DIR/rule_provider" >"$PREPARE_LOG" 2>&1 || {
+		warn "configuration preparation failed; see $PREPARE_LOG"
+		return 1
+	}
+	chmod 0600 "$RUNTIME_CONFIG"
+
+	mem=$(uci_get mem_limit 8MiB)
+	gogc=$(uci_get gogc 5)
+	procs=$(uci_get gomaxprocs 4)
+	if [ "$(uci_get preflight 1)" = "1" ]; then
+		env GOMEMLIMIT="$mem" GOGC="$gogc" GOMAXPROCS=1 \
+			"$PROG" -t -d "$DATA_DIR" -f "$RUNTIME_CONFIG" \
+			>"$PREFLIGHT_LOG" 2>&1 || {
+			warn "preflight test failed; see $PREFLIGHT_LOG"
+			return 1
+		}
+	fi
+	return 0
+}
+
+start_service() {
+	local enabled config mem gogc procs
+	enabled=$(uci_get enabled 0)
+	if [ "$enabled" != "1" ]; then
+		warn "disabled in UCI (mihomo_rd15.main.enabled=0)"
+		return 0
+	fi
+
+	# Mutual exclusion: this router only has enough RAM for one proxy stack.
+	if [ -x /etc/init.d/mesl ] && [ "$(uci -q get mesl.main.enabled 2>/dev/null)" = "1" ]; then
+		/etc/init.d/mesl stop >/dev/null 2>&1 || true
+		uci -q set mesl.main.enabled='0'
+		uci -q commit mesl
+	fi
+
+	prepare_config || return 1
+	write_dnsmasq_include
+
+	config=$(uci_get config_path /etc/mihomo-rd15/config.yaml)
+	mem=$(uci_get mem_limit 8MiB)
+	gogc=$(uci_get gogc 5)
+	procs=$(uci_get gomaxprocs 4)
+
+	procd_open_instance mihomo-rd15
+	procd_set_param command /bin/sh -c \
+		"exec env SAFE_PATHS='$DATA_DIR' GOMEMLIMIT='$mem' GOGC='$gogc' GOMAXPROCS='$procs' '$PROG' -d '$DATA_DIR' -f '$RUNTIME_CONFIG' >>'$LOG' 2>&1"
+	procd_set_param respawn 3600 5 1
+	procd_set_param stdout 0
+	procd_set_param stderr 0
+	procd_set_param term_timeout 10
+	procd_set_param limits nofile="65535 65535"
+	procd_close_instance
+	apply_firewall || return 1
+
+	# procd owns respawn and readiness. Do not probe a just-forked process with
+	# pidof: a short-lived bootstrap child can be a zombie or be replaced by the
+	# first respawn, which used to make this script tear down the DNS include.
+	log "launched: config=$config mode=tproxy node=$(uci_get node auto)"
+	return 0
+}
+
+stop_service() {
+	remove_firewall
+	remove_dnsmasq_include
+	log "stopped"
+}
+
+reload_service() {
+	stop
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger "mihomo_rd15"
+}
+
+check() {
+	prepare_config || return 1
+	echo "mihomo-rd15: configuration and preflight checks passed"
+	tail -n 10 "$PREPARE_LOG" 2>/dev/null || true
+	[ -f "$PREFLIGHT_LOG" ] && tail -n 5 "$PREFLIGHT_LOG" 2>/dev/null || true
+	return 0
+}
+
+logs() {
+	tail -n 60 "$PREPARE_LOG" 2>/dev/null
+	tail -n 80 "$PREFLIGHT_LOG" 2>/dev/null
+	tail -n 120 "$LOG" 2>/dev/null
+}

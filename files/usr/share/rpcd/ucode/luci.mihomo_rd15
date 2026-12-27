@@ -1,0 +1,386 @@
+'use strict';
+
+import { popen, readfile, access } from 'fs';
+import { cursor } from 'uci';
+
+const INIT = '/etc/init.d/mihomo-rd15';
+const CURL = '/usr/bin/curl';
+const CONFIG = '/etc/mihomo-rd15/config.yaml';
+const SUB_TMP = '/tmp/mihomo-rd15-subscription.yaml';
+const IMPORT_STATE = '/tmp/mihomo-rd15-import.state';
+const IMPORT_PID = '/tmp/mihomo-rd15-import.pid';
+const IMPORT_LOG = '/tmp/mihomo-rd15-import.log';
+const STORE_DIR = '/etc/mihomo-rd15/subscriptions';
+const STORE_LIST = '/etc/mihomo-rd15/subscriptions.list';
+const SITES = {
+	google: {
+		label: 'Google',
+		url: 'https://www.google.com/generate_204'
+	},
+	youtube: {
+		label: 'YouTube',
+		url: 'https://www.youtube.com/generate_204'
+	}
+};
+
+function shq(s) {
+	return "'" + replace(`${s}`, "'", "'\\''") + "'";
+}
+
+function run(args) {
+	const p = popen(join(' ', map(args, shq)) + ' 2>&1', 'r');
+	if (!p)
+		return { code: -1, out: '' };
+	const out = trim(p.read('all') ?? '');
+	return { code: p.close(), out: out };
+}
+
+function uciMain(name, fallback) {
+	const c = cursor();
+	const v = c.get('mihomo_rd15', 'main', name);
+	return (v == null || v === '') ? fallback : `${v}`;
+}
+
+function serviceState(action) {
+	const commands = {
+		start: "uci set mihomo_rd15.main.enabled='1'; uci commit mihomo_rd15; /etc/init.d/mihomo-rd15 start",
+		stop: "uci set mihomo_rd15.main.enabled='0'; uci commit mihomo_rd15; /etc/init.d/mihomo-rd15 stop",
+		restart: "uci set mihomo_rd15.main.enabled='1'; uci commit mihomo_rd15; /etc/init.d/mihomo-rd15 restart",
+		enable: "uci set mihomo_rd15.main.enabled='1'; uci commit mihomo_rd15; /etc/init.d/mihomo-rd15 enable; /etc/init.d/mihomo-rd15 start",
+		disable: "uci set mihomo_rd15.main.enabled='0'; uci commit mihomo_rd15; /etc/init.d/mihomo-rd15 stop; /etc/init.d/mihomo-rd15 disable"
+	};
+	if (!(action in commands))
+		return { ok: false, error: 'invalid action' };
+	system([
+		'/bin/sh', '-c',
+		`( ${commands[action]} ) >/tmp/mihomo-rd15-ui.log 2>&1 &`
+	]);
+	return { ok: true, queued: true, action: action };
+}
+
+function launchImport(url, file, requestedName) {
+	let label = `${requestedName ?? ''}`;
+	label = replace(replace(replace(label, '\t', ' '), '\r', ' '), '\n', ' ');
+	if (length(label) > 80)
+		label = substr(label, 0, 80);
+	let body;
+	if (url != null) {
+		body = CURL + " -4 -fsSL --compressed -A 'clash.meta' " +
+			"--connect-timeout 6 --max-time 60 --max-filesize 16777216 " +
+			'-o ' + shq(SUB_TMP) + ' ' + shq(url) + ' || rc=$?; ' +
+			'if [ "$rc" = 0 ]; then chmod 0600 ' + shq(SUB_TMP) + '; ' +
+			'/usr/bin/mihomo-rd15 import ' + shq(SUB_TMP) + ' || rc=$?; fi; ' +
+			'rm -f ' + shq(SUB_TMP) + '; ';
+	}
+	else {
+		body = '/usr/bin/mihomo-rd15 import ' + shq(file) + ' || rc=$?; ';
+	}
+	const register =
+		'if [ "$rc" = 0 ]; then ' +
+		'mkdir -p ' + shq(STORE_DIR) + '; ' +
+		'cp -f /etc/mihomo-rd15/config.yaml ' + shq(STORE_DIR) + '/"$id.yaml" && ' +
+		'cp -f /etc/mihomo-rd15/config.yaml.nodes ' + shq(STORE_DIR) + '/"$id.nodes" || rc=$?; ' +
+		'fi; ' +
+		'if [ "$rc" = 0 ]; then ' +
+		'n=$(grep -c . ' + shq(STORE_LIST) + ' 2>/dev/null); [ -n "$n" ] || n=0; ' +
+		'label=' + shq(label) + '; [ -n "$label" ] || label="订阅 $((n + 1))"; ' +
+		'printf "%s\\t%s\\t%s\\n" "$id" "$label" "$id.yaml" >> ' + shq(STORE_LIST) + '; ' +
+		'uci -q set mihomo_rd15.main.subscription="$id"; uci -q commit mihomo_rd15 || rc=$?; ' +
+		'fi; ';
+	const job =
+		'rm -f /etc/mihomo-rd15/config.yaml.tmp; ' +
+		"printf 'RUNNING\\n' > " + shq(IMPORT_STATE) + '; ' +
+		'( rc=0; id="sub_$(date +%s)_$$"; ' +
+		'if [ "$(uci -q get mihomo_rd15.main.enabled 2>/dev/null)" = "1" ]; then ' +
+		'/etc/init.d/mihomo-rd15 stop >/dev/null 2>&1 || true; ' +
+		"uci -q set mihomo_rd15.main.enabled='0'; uci -q commit mihomo_rd15; fi; " +
+		body + register +
+		'if [ "$rc" = 0 ]; then ' + INIT + ' check || rc=$?; fi; ' +
+		'if [ "$rc" = 0 ]; then printf "OK\\n" > ' + shq(IMPORT_STATE) + '; ' +
+		'else printf "FAILED\\n" > ' + shq(IMPORT_STATE) + '; fi ) > ' +
+		shq(IMPORT_LOG) + ' 2>&1 & echo $! > ' + shq(IMPORT_PID);
+	system([ '/bin/sh', '-c', job ]);
+	return { ok: true, queued: true };
+}
+
+function listSubscriptions() {
+	const active = uciMain('subscription', '');
+	const text = trim(readfile(STORE_LIST) ?? '');
+	let items = [];
+	if (text != '') {
+		for (let line in split(text, '\n')) {
+			if (line == '')
+				continue;
+			const parts = split(line, '\t');
+			if (length(parts) >= 3) {
+				items[length(items)] = {
+					id: parts[0],
+					label: parts[1],
+					active: parts[0] == active
+				};
+			}
+		}
+	}
+	return { ok: true, subscriptions: items, active: active };
+}
+
+function importStatus() {
+	let state = trim(readfile(IMPORT_STATE) ?? '');
+	if (state == '')
+		return { state: 'idle', log: '' };
+	// Pure tmpfs reads only: spawning tail/kill processes here can itself be
+	// starved while the one-time MRS conversion is using the slow CPU.
+	const log = readfile(IMPORT_LOG) ?? '';
+	const loglen = length(log);
+	return {
+		state: state,
+		log: loglen > 6000 ? substr(log, loglen - 6000, 6000) : log
+	};
+}
+
+const methods = {
+	nodes: {
+		call: function() {
+			const config = uciMain('config_path', CONFIG);
+			const text = readfile(config + '.nodes');
+			if (text == null)
+				return { ok: false, nodes: [], selected: uciMain('node', ''), error: '尚未导入配置，或节点列表缓存不存在' };
+			let nodes = [];
+			for (let line in split(trim(`${text}`), '\n')) {
+				if (line != '')
+					nodes[length(nodes)] = line;
+			}
+			return { ok: true, nodes: nodes, selected: uciMain('node', '') };
+		}
+	},
+
+	import_url: {
+		args: { url: 'url', name: 'name' },
+		call: function(req) {
+			const url = `${req.args?.url ?? ''}`;
+			if (!match(url, /^https?:\/\/\S+$/))
+				return { ok: false, error: '请输入以 http:// 或 https:// 开头的订阅链接' };
+			return launchImport(url, null, req.args?.name ?? '');
+		}
+	},
+
+	import_file: {
+		args: { path: 'path', name: 'name' },
+		call: function(req) {
+			const path = `${req.args?.path ?? ''}`;
+			if (path == '' || access(path, 'r') != true)
+				return { ok: false, error: '本地 YAML 文件不存在或不可读' };
+			return launchImport(null, path, req.args?.name ?? '');
+		}
+	},
+
+	import_status: {
+		call: function() {
+			return importStatus();
+		}
+	},
+
+	subscriptions: {
+		call: function() {
+			return listSubscriptions();
+		}
+	},
+
+	activate_sub: {
+		args: { id: 'id' },
+		call: function(req) {
+			const id = `${req.args?.id ?? ''}`;
+			if (!match(id, /^sub_[0-9]+_[0-9]+$/))
+				return { ok: false, error: '无效的订阅编号' };
+			const src = STORE_DIR + '/' + id + '.yaml';
+			const nodes = STORE_DIR + '/' + id + '.nodes';
+			if (access(src, 'r') != true || access(nodes, 'r') != true)
+				return { ok: false, error: '该订阅文件不存在或节点缓存缺失' };
+			const script =
+				'cp -f ' + shq(src) + ' /etc/mihomo-rd15/config.yaml.tmp && ' +
+				'chmod 0600 /etc/mihomo-rd15/config.yaml.tmp && mv -f /etc/mihomo-rd15/config.yaml.tmp /etc/mihomo-rd15/config.yaml && ' +
+				'cp -f ' + shq(nodes) + ' /etc/mihomo-rd15/config.yaml.nodes.tmp && ' +
+				'chmod 0600 /etc/mihomo-rd15/config.yaml.nodes.tmp && mv -f /etc/mihomo-rd15/config.yaml.nodes.tmp /etc/mihomo-rd15/config.yaml.nodes && ' +
+				"uci -q set mihomo_rd15.main.enabled='0'; uci -q delete mihomo_rd15.main.node; " +
+				'uci -q set mihomo_rd15.main.subscription=' + shq(id) + '; uci -q commit mihomo_rd15; ' +
+				'( /etc/init.d/mihomo-rd15 stop >/dev/null 2>&1 || true ) &';
+			const r = run([ '/bin/sh', '-c', script ]);
+			return { ok: r.code == 0, active: id, error: r.out };
+		}
+	},
+
+	delete_sub: {
+		args: { id: 'id' },
+		call: function(req) {
+			const id = `${req.args?.id ?? ''}`;
+			if (!match(id, /^sub_[0-9]+_[0-9]+$/))
+				return { ok: false, error: '无效的订阅编号' };
+			const active = uciMain('subscription', '') == id;
+			let script =
+				'awk -F "\\t" -v id=' + shq(id) + ' \'$1 != id\' ' + shq(STORE_LIST) +
+				' > ' + shq(STORE_LIST + '.tmp') + ' 2>/dev/null; ' +
+				'[ -f ' + shq(STORE_LIST + '.tmp') + ' ] && mv -f ' + shq(STORE_LIST + '.tmp') + ' ' + shq(STORE_LIST) + '; ' +
+				'rm -f ' + shq(STORE_DIR + '/' + id + '.yaml') + ' ' + shq(STORE_DIR + '/' + id + '.nodes') + '; ';
+			if (active) {
+				script +=
+					'rm -f /etc/mihomo-rd15/config.yaml /etc/mihomo-rd15/config.yaml.nodes /etc/mihomo-rd15/cache.db; ' +
+					'find /etc/mihomo-rd15/rule_provider -type f -exec rm -f -- {} + 2>/dev/null || true; ' +
+					"uci -q delete mihomo_rd15.main.node; uci -q delete mihomo_rd15.main.subscription; " +
+					"uci -q set mihomo_rd15.main.enabled='0'; uci -q commit mihomo_rd15; " +
+					'( /etc/init.d/mihomo-rd15 stop >/dev/null 2>&1 || true ) &';
+			}
+			const r = run([ '/bin/sh', '-c', script ]);
+			return { ok: r.code == 0, deleted: id, active: active, error: r.out };
+		}
+	},
+
+	clear_config: {
+		call: function() {
+			const job =
+				'( /etc/init.d/mihomo-rd15 stop >/dev/null 2>&1 || true; ' +
+				'rm -f /etc/mihomo-rd15/config.yaml /etc/mihomo-rd15/config.yaml.nodes ' +
+				'/etc/mihomo-rd15/config.yaml.nodes.tmp /etc/mihomo-rd15/config.yaml.tmp ' +
+				'/etc/mihomo-rd15/cache.db; ' +
+				'find /etc/mihomo-rd15/rule_provider -type f -exec rm -f -- {} + 2>/dev/null || true; ' +
+				'rm -f /etc/mihomo-rd15/subscriptions/*.yaml /etc/mihomo-rd15/subscriptions/*.nodes /etc/mihomo-rd15/subscriptions.list; ' +
+				'rm -rf /tmp/mihomo-rd15; ' +
+				"uci -q set mihomo_rd15.main.enabled='0'; " +
+				'uci -q delete mihomo_rd15.main.node; uci -q delete mihomo_rd15.main.subscription; ' +
+				'uci -q commit mihomo_rd15; sync ) >/tmp/mihomo-rd15-clear.log 2>&1 &';
+			system([ '/bin/sh', '-c', job ]);
+			return { ok: true, queued: true };
+		}
+	},
+
+	status: {
+		call: function() {
+			const p = run([ 'pidof', 'mihomo' ]);
+			let running = false;
+			let livepid = '';
+			if (p.code == 0 && p.out != '') {
+				for (let candidate in split(p.out, ' ')) {
+					const stat = readfile(`/proc/${candidate}/stat`) ?? '';
+					const sm = match(stat, /\)\s+([A-Z])/);
+					if (sm && sm[1] != 'Z') {
+						running = true;
+						livepid = candidate;
+						break;
+					}
+				}
+			}
+			let rss = 0, vmsize = 0, swap = 0, threads = 0;
+			if (running) {
+				const text = readfile(`/proc/${livepid}/status`) ?? '';
+				for (let line in split(text, '\n')) {
+					let m;
+					if ((m = match(line, /^VmRSS:\s+(\d+)/)))
+						rss = +m[1];
+					else if ((m = match(line, /^VmSize:\s+(\d+)/)))
+						vmsize = +m[1];
+					else if ((m = match(line, /^VmSwap:\s+(\d+)/)))
+						swap = +m[1];
+					else if ((m = match(line, /^Threads:\s+(\d+)/)))
+						threads = +m[1];
+				}
+			}
+			const link = run([ 'ip', '-o', 'link', 'show' ]);
+			return {
+				ok: true,
+				running: running,
+				enabled: uciMain('enabled', '0') == '1',
+				autostart: access('/etc/rc.d/S99mihomo-rd15', 'x'),
+				node: uciMain('node', 'auto'),
+				subscription: uciMain('subscription', ''),
+				config: uciMain('config_path', '/etc/mihomo-rd15/config.yaml'),
+				stack: 'tproxy',
+				meta: match(link.out, /Meta/) != null,
+				tproxy: running && run([ 'nft', 'list', 'table', 'inet', 'mihomo_rd15' ]).code == 0,
+				rss_kb: rss,
+				vmsize_kb: vmsize,
+				swap_kb: swap,
+				threads: threads
+			};
+		}
+	},
+
+	site_check: {
+		args: { site: 'site' },
+		call: function(req) {
+			const site = `${req.args?.site ?? ''}`;
+			const target = SITES[site];
+			if (!target)
+				return { ok: false, site: site, error: 'unsupported site' };
+			const running = run([ 'pidof', 'mihomo' ]).code == 0;
+			if (!running) {
+				return {
+					ok: false, site: site, label: target.label,
+					running: false, http: 0, time_ms: 0,
+					error: 'Mihomo is not running'
+				};
+			}
+			const args = [
+				CURL, '-4', '-sS', '-x', 'http://127.0.0.1:7890', '-o', '/dev/null',
+				'--connect-timeout', '15', '--max-time', '30',
+				'-w', '%{http_code}|%{time_total}|%{remote_ip}',
+				target.url
+			];
+			const r = run(args);
+			const m = match(r.out, /^(\d{3})\|([0-9.]+)\|([^|\n]*)/);
+			const http = m ? +(m[1] ?? 0) : 0;
+			const total = m ? +(m[2] ?? 0) : 0;
+			const ok = r.code == 0 && http >= 200 && http < 300;
+			return {
+				ok: ok,
+				site: site,
+				label: target.label,
+				running: true,
+				http: http,
+				time_ms: int(total * 1000 + 0.5),
+				remote_ip: m ? `${m[3] ?? ''}` : '',
+				exit_code: r.code,
+				error: ok ? '' : (r.out || `curl exit ${r.code}`)
+			};
+		}
+	},
+
+	service: {
+		args: { action: 'action' },
+		call: function(req) {
+			const action = `${req.args?.action ?? ''}`;
+			if ((action == 'start' || action == 'restart' || action == 'enable') &&
+			    uciMain('node', '') == '')
+				return { ok: false, error: '请先手动选择节点并点击“应用节点”' };
+			return serviceState(action);
+		}
+	},
+
+	set_node: {
+		args: { node: 'node' },
+		call: function(req) {
+			let node = `${req.args?.node ?? ''}`;
+			if (node == 'auto')
+				node = '';
+			const r = run([ '/usr/bin/mihomo-rd15', 'set-node', node == '' ? 'auto' : node ]);
+			return {
+				ok: r.code == 0,
+				queued: r.code != 0,
+				node: node == '' ? 'auto' : node,
+				error: r.out
+			};
+		}
+	},
+
+	logs: {
+		call: function() {
+			const r = run([
+				'/bin/sh', '-c',
+				"tail -n 40 /tmp/mihomo-rd15/prepare.log 2>/dev/null; " +
+				"tail -n 20 /tmp/mihomo-rd15/preflight.log 2>/dev/null; " +
+				"tail -n 80 /tmp/mihomo-rd15/mihomo.log 2>/dev/null"
+			]);
+			return { ok: true, text: substr(r.out, 0, 16000) };
+		}
+	}
+};
+
+return { 'luci.mihomo_rd15': methods };

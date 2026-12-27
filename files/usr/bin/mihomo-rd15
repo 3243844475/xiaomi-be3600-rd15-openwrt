@@ -1,0 +1,88 @@
+#!/bin/sh
+
+INIT=/etc/init.d/mihomo-rd15
+CONFIG=/etc/mihomo-rd15/config.yaml
+
+usage() {
+	cat <<-'EOF'
+		Usage: mihomo-rd15 <command> [arg]
+
+		  import FILE       Copy a Clash/Mihomo YAML to /etc/mihomo-rd15/config.yaml
+		  test              Validate YAML and prepare the low-memory runtime
+		  enable            Enable the boot service and start now
+		  disable           Stop and disable the boot service
+		  start|stop|restart
+		  set-node NAME|auto
+		  status
+		  logs
+	EOF
+}
+
+status() {
+	local pid
+	echo "enabled: $(uci -q get mihomo_rd15.main.enabled || echo 0)"
+	echo "config:  $(uci -q get mihomo_rd15.main.config_path || echo "$CONFIG")"
+	echo "node:    $(uci -q get mihomo_rd15.main.node || echo auto)"
+	pid=$(pidof mihomo 2>/dev/null | awk '{print $1}')
+	if [ -n "$pid" ]; then
+		echo "running: yes (pid $pid)"
+		grep -E 'Vm(Size|RSS|Swap)|Threads' "/proc/$pid/status" 2>/dev/null
+	else
+		echo "running: no"
+	fi
+	nft list table inet mihomo_rd15 >/dev/null 2>&1 && echo 'tproxy: active' || echo 'tproxy: inactive'
+	cat /proc/swaps 2>/dev/null | tail -n +2
+}
+
+case "$1" in
+	import)
+		[ -f "$2" ] || { echo "source YAML not found: $2" >&2; exit 1; }
+		mkdir -p /etc/mihomo-rd15
+		cp -f "$2" "$CONFIG.tmp" && chmod 0600 "$CONFIG.tmp" && mv -f "$CONFIG.tmp" "$CONFIG"
+		# Cache the node names while this one-off Ruby process has the parsed
+		# model. The LuCI node selector can then read a tiny text file instead
+		# of starting another Ruby interpreter while Mihomo is running.
+		if ruby /usr/share/mihomo-rd15/nodes.rb "$CONFIG" > "$CONFIG.nodes.tmp" 2>/dev/null; then
+			chmod 0600 "$CONFIG.nodes.tmp" && mv -f "$CONFIG.nodes.tmp" "$CONFIG.nodes"
+		else
+			rm -f "$CONFIG.nodes.tmp" "$CONFIG.nodes"
+		fi
+		uci set mihomo_rd15.main.config_path="$CONFIG"
+		uci commit mihomo_rd15
+		echo "imported: $CONFIG"
+		;;
+	test)
+		"$INIT" check
+		;;
+	enable)
+		uci set mihomo_rd15.main.enabled='1'
+		uci commit mihomo_rd15
+		"$INIT" enable
+		"$INIT" start
+		;;
+	disable)
+		"$INIT" stop >/dev/null 2>&1 || true
+		"$INIT" disable
+		uci set mihomo_rd15.main.enabled='0'
+		uci commit mihomo_rd15
+		;;
+	set-node)
+		[ -n "$2" ] || { echo "node name required" >&2; exit 1; }
+		if [ "$2" = "auto" ]; then node=""; else node=$2; fi
+		uci set mihomo_rd15.main.node="$node"
+		uci commit mihomo_rd15
+		if pidof mihomo >/dev/null 2>&1; then
+			( "$INIT" restart >/tmp/mihomo-rd15-node-restart.log 2>&1 ) &
+		fi
+		;;
+	start|stop|restart|reload|logs|check)
+		"$INIT" "$1"
+		;;
+	status)
+		status
+		;;
+	*)
+		usage
+		exit 1
+		;;
+esac
