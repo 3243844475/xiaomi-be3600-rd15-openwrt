@@ -36,8 +36,9 @@ route while retaining its proxies and policy groups.
   this hardware. The package preserves the OpenWrt wireless configuration and
   does not modify Wi-Fi drivers or calibration data.
 - This project does not include Qualcomm/Xiaomi firmware, bootloader images,
-  ART/calibration data, Mesl binaries, router backups, subscriptions or
-  credentials.
+  Mesl binaries, subscriptions or credentials. The explicitly requested
+  device-specific ART/U-Boot recovery set is isolated under `recovery/`; see
+  `recovery/README.md` before using it.
 
 ## Repository layout
 

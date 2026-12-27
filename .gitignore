@@ -16,3 +16,6 @@
 *.gz
 *.ko
 *.o
+
+# Explicitly tracked recovery partitions for device K5UJ47696 only.
+!/recovery/**/*.bin
